@@ -188,6 +188,5 @@ def load_and_fit_model(file_path: str):
 
     m_bldg_model = LinearRegression()
     m_bldg_model.fit(X_full.loc[~is_test_bldg], y_full.loc[~is_test_bldg])
-    m_bldg_model = LinearRegression()
 m_bldg_model.fit(X_full.loc[~is_test_bldg], y_full.loc[~is_test_bldg])
 pred_bldg_wan = np.exp(m_bldg_model.predict(X_full.loc[is_test_bldg]))
