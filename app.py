@@ -63,11 +63,7 @@ def load_and_fit_model(file_path: str):
     df["_parking"] = pd.to_numeric(df[parking_col], errors="coerce").fillna(0.0) if parking_col else 0.0
     df["_mrt_open"] = pd.to_numeric(df[mrt_open_col], errors="coerce").fillna(1.0) if mrt_open_col else 1.0
 
-    for col_name, default_val in [
-        ("_age", 15.0),
-        ("_floor", 5.0),
-        ("_total_floor", 12.0),
-    ]:
+    for col_name, default_val in [("_age", 15.0), ("_floor", 5.0), ("_total_floor", 12.0)]:
         med_val = float(df[col_name].median()) if df[col_name].notna().any() else default_val
         df[col_name] = df[col_name].fillna(med_val)
 
@@ -84,15 +80,12 @@ def load_and_fit_model(file_path: str):
     )
     df = df.loc[valid_mask].copy()
 
-    # 若價格單位疑似以「元」計而非「萬元」（例如中位數大於 100,000），自動換算為萬元
     price_unit_scale = 10000.0 if float(df["_price"].median()) > 100000.0 else 1.0
     df["_price_wan"] = df["_price"] / price_unit_scale
-
     df["ln_total_adj"] = np.log(df["_price_wan"])
     df["ln_area"] = np.log(df["_area"])
     df["floor_ratio"] = np.clip(df["_floor"] / np.maximum(df["_total_floor"], 1.0), 0.0, 1.5)
 
-    # 細部計畫區（以 plan01 為基準組）
     if plan_col:
         raw_plans = df[plan_col].astype(str).str.strip().replace({"": "其他", "nan": "其他", "None": "其他"})
     else:
@@ -108,12 +101,29 @@ def load_and_fit_model(file_path: str):
     if base_col_name in plan_dummies.columns:
         plan_dummies = plan_dummies.drop(columns=[base_col_name])
 
-    # 其他數值型區位/環境變數（自動納入，排除敏感或 ID 欄位）
     exclude_cols = {
-        price_col, area_col, age_col, floor_col, total_floor_col, parking_col,
-        mrt_open_col, plan_col, split_col, bldg_col,
-        "_price", "_area", "_age", "_floor", "_total_floor", "_parking",
-        "_mrt_open", "_price_wan", "ln_total_adj", "ln_area", "floor_ratio", "_plan_clean",
+        price_col,
+        area_col,
+        age_col,
+        floor_col,
+        total_floor_col,
+        parking_col,
+        mrt_open_col,
+        plan_col,
+        split_col,
+        bldg_col,
+        "_price",
+        "_area",
+        "_age",
+        "_floor",
+        "_total_floor",
+        "_parking",
+        "_mrt_open",
+        "_price_wan",
+        "ln_total_adj",
+        "ln_area",
+        "floor_ratio",
+        "_plan_clean",
     }
     extra_num_cols = []
     for c in df.columns:
@@ -144,7 +154,6 @@ def load_and_fit_model(file_path: str):
     X_full = pd.concat([base_features, plan_dummies], axis=1)
     y_full = df["ln_total_adj"].astype(float)
 
-    # 全樣本迴歸模型（用於係數表與白話解讀）
     full_model = LinearRegression()
     full_model.fit(X_full, y_full)
     pred_ln_full = full_model.predict(X_full)
@@ -188,5 +197,132 @@ def load_and_fit_model(file_path: str):
 
     m_bldg_model = LinearRegression()
     m_bldg_model.fit(X_full.loc[~is_test_bldg], y_full.loc[~is_test_bldg])
-m_bldg_model.fit(X_full.loc[~is_test_bldg], y_full.loc[~is_test_bldg])
-pred_bldg_wan = np.exp(m_bldg_model.predict(X_full.loc[is_test_bldg]))
+    pred_bldg_wan = np.exp(m_bldg_model.predict(X_full.loc[is_test_bldg]))
+    m_b = _metrics_from_actual_pred(df.loc[is_test_bldg, "_price_wan"].values, pred_bldg_wan)
+
+    coef_df = pd.DataFrame(
+        {
+            "變數": list(X_full.columns),
+            "迴歸係數": full_model.coef_,
+            "近似百分比影響(%)": (np.exp(full_model.coef_) - 1.0) * 100.0,
+        }
+    )
+
+    plan_options = sorted(df["_plan_clean"].unique().tolist())
+    defaults = {
+        "extra_medians": {c: float(df[c].median()) for c in extra_num_cols},
+        "plan_options": plan_options,
+        "base_plan": base_plan,
+        "feature_cols": list(X_full.columns),
+        "n_rows": int(len(df)),
+        "r2_full": r2_full,
+        "intercept": float(full_model.intercept_),
+    }
+
+    return full_model, coef_df, m_r, m_b, defaults
+
+
+st.title("🏢 西屯區住宅大樓自動估價網站 (AVM)")
+st.caption("資料基準：西屯住宅大樓_練習資料.xlsx（價格已調整至 115 年 11 月；迴歸模型即時運算）")
+
+try:
+    full_model, coef_df, m_r, m_b, defaults = load_and_fit_model(DATA_FILE)
+except Exception as e:
+    st.error(f"資料載入或模型訓練發生錯誤：{e}")
+    st.stop()
+
+tab_est, tab_info = st.tabs(["🏠 立即試算估價", "📊 模型說明與準確度"])
+
+with tab_est:
+    st.subheader("輸入房屋條件")
+    col1, col2 = st.columns(2)
+
+    with col1:
+        area_val = st.number_input("面積（坪，含車位）例：35.0", min_value=1.0, max_value=500.0, value=35.0, step=0.5)
+        age_val = st.number_input("屋齡（年）例：12.0", min_value=0.0, max_value=100.0, value=12.0, step=0.5)
+        floor_val = st.number_input("移轉樓層（樓）例：6", min_value=1, max_value=80, value=6, step=1)
+
+    with col2:
+        total_floor_val = st.number_input("總樓層數（樓）例：15", min_value=1, max_value=80, value=15, step=1)
+        parking_val = st.number_input("車位數（個）例：1", min_value=0, max_value=20, value=1, step=1)
+        plan_choice = st.selectbox("細部計畫區", options=defaults["plan_options"], index=0)
+
+    if floor_val > total_floor_val:
+        st.warning("提醒：移轉樓層大於總樓層數，請確認輸入是否正確。")
+
+    out_of_scope = []
+    if not (8.0 <= area_val <= 150.0):
+        out_of_scope.append("面積超出常見樣本範圍（8～150 坪）")
+    if not (0.0 <= age_val <= 42.0):
+        out_of_scope.append("屋齡超出常見樣本範圍（0～42 年）")
+    if not (2.0 <= total_floor_val <= 41.0):
+        out_of_scope.append("總樓層超出常見樣本範圍（2～41 層）")
+    if "其他" in str(plan_choice):
+        out_of_scope.append("所選細部計畫區成交樣本較少")
+
+    if out_of_scope:
+        st.warning("適用範圍提醒：" + "；".join(out_of_scope) + "，估價結果請審慎參考。")
+
+    row_dict = {col: 0.0 for col in defaults["feature_cols"]}
+    if "ln_area" in row_dict:
+        row_dict["ln_area"] = float(np.log(max(area_val, 0.1)))
+    if "age" in row_dict:
+        row_dict["age"] = float(age_val)
+    if "floor" in row_dict:
+        row_dict["floor"] = float(floor_val)
+    if "total_floor" in row_dict:
+        row_dict["total_floor"] = float(max(total_floor_val, 1))
+    if "floor_ratio" in row_dict:
+        row_dict["floor_ratio"] = float(np.clip(floor_val / max(total_floor_val, 1), 0.0, 1.5))
+    if "parking" in row_dict:
+        row_dict["parking"] = float(parking_val)
+    if "mrt_open" in row_dict:
+        row_dict["mrt_open"] = 1.0
+
+    for c, med_v in defaults["extra_medians"].items():
+        if c in row_dict:
+            row_dict[c] = float(med_v)
+
+    dummy_col = f"plan_{plan_choice}"
+    if dummy_col in row_dict:
+        row_dict[dummy_col] = 1.0
+
+    X_input = pd.DataFrame([row_dict], columns=defaults["feature_cols"])
+    pred_wan = float(np.exp(full_model.predict(X_input)[0]))
+    unit_wan_per_ping = pred_wan / max(area_val, 0.1)
+
+    band_pct = max(m_b[0] / 100.0, 0.05)
+    low_wan = pred_wan * (1.0 - band_pct)
+    high_wan = pred_wan * (1.0 + band_pct)
+
+    st.markdown("---")
+    st.subheader("估價結果")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("迴歸估計總價", f"{pred_wan:,.1f} 萬元")
+    m2.metric("平均每坪單價", f"{unit_wan_per_ping:,.1f} 萬元/坪")
+    m3.metric(f"參考區間（±{band_pct*100:.1f}%）", f"{low_wan:,.0f} ～ {high_wan:,.0f} 萬元")
+
+    st.info(
+        f"白話解讀：依目前輸入條件推估總價約 **{pred_wan:,.1f} 萬元**；"
+        f"整棟分組測試集平均誤差約 **{m_b[0]:.1f}%**，跨社區或特殊產品建議搭配實價登錄逐筆比對。"
+    )
+
+with tab_info:
+    st.subheader("測試組準確度比較（誤差以還原萬元計算）")
+    perf_df = pd.DataFrame(
+        {
+            "分組方式": ["隨機分組 (split)", "整棟分組 (bldg_id)"],
+            "MAPE (%)": [round(m_r[0], 2), round(m_b[0], 2)],
+            "誤差中位數 (%)": [round(m_r[1], 2), round(m_b[1], 2)],
+            "±10% 命中率 (%)": [round(m_r[2], 2), round(m_b[2], 2)],
+            "±20% 命中率 (%)": [round(m_r[3], 2), round(m_b[3], 2)],
+        }
+    )
+    st.dataframe(perf_df, use_container_width=True, hide_index=True)
+
+    st.subheader("全樣本迴歸係數表")
+    st.caption(f"有效樣本數：{defaults['n_rows']:,} 筆｜全樣本 R²：{defaults['r2_full']:.4f}")
+    st.dataframe(coef_df, use_container_width=True, hide_index=True)
+
+st.markdown("---")
+st.caption("免責聲明：本估值為統計模型之參考值，不構成不動產估價報告。")
