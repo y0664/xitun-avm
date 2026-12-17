@@ -10,6 +10,7 @@ st.set_page_config(
 )
 
 DATA_FILE = "西屯住宅大樓_練習資料.xlsx"
+LOOKUP_FILE = "西屯門牌區位查找表.xlsx"
 
 
 def _pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
@@ -18,6 +19,11 @@ def _pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
         c_low = cand.strip().lower()
         if c_low in cols_lower:
             return cols_lower[c_low]
+    for c in df.columns:
+        c_low = str(c).strip().lower()
+        for cand in candidates:
+            if cand.strip().lower() in c_low:
+                return c
     return None
 
 
@@ -161,7 +167,6 @@ def load_and_fit_model(file_path: str):
     ss_tot = float(np.sum((y_full.values - np.mean(y_full.values)) ** 2))
     r2_full = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
 
-    # 1. 隨機分組 (split) 驗證
     if split_col is not None:
         s_raw = df[split_col]
         if pd.api.types.is_numeric_dtype(s_raw):
@@ -185,7 +190,6 @@ def load_and_fit_model(file_path: str):
     pred_split_wan = np.exp(m_split_model.predict(X_full.loc[is_test_split]))
     m_r = _metrics_from_actual_pred(df.loc[is_test_split, "_price_wan"].values, pred_split_wan)
 
-    # 2. 整棟分組 (bldg_id) 驗證
     if bldg_col is not None:
         unique_bldgs = df[bldg_col].astype(str).fillna("missing_bldg").unique()
         rng_b = np.random.default_rng(42)
@@ -222,6 +226,61 @@ def load_and_fit_model(file_path: str):
     return full_model, coef_df, m_r, m_b, defaults
 
 
+@st.cache_data(show_spinner="正在載入西屯門牌區位查找表...")
+def load_address_lookup(lookup_path: str):
+    try:
+        ldf = pd.read_excel(lookup_path)
+    except Exception as exc:
+        return None, str(exc)
+
+    addr_col = _pick_col(ldf, ["門牌", "地址", "address", "addr", "full_address", "建物門牌", "土地位置建物門牌"])
+    plan_col = _pick_col(ldf, ["plan", "detail_plan", "zoning_plan", "細部計畫區", "都市計畫"])
+    lat_col = _pick_col(ldf, ["lat", "latitude", "緯度", "y_wgs84", "wgs84_lat"])
+    lon_col = _pick_col(ldf, ["lon", "lng", "longitude", "經度", "x_wgs84", "wgs84_lon"])
+
+    if addr_col is None:
+        return None, f"查找表中找不到門牌或地址欄位，現有欄位為：{list(ldf.columns)}"
+
+    ldf = ldf.copy()
+    ldf["_addr_str"] = ldf[addr_col].astype(str).str.strip()
+    ldf = ldf[ldf["_addr_str"] != ""].drop_duplicates(subset=["_addr_str"]).reset_index(drop=True)
+
+    meta = {
+        "addr_col": addr_col,
+        "plan_col": plan_col,
+        "lat_col": lat_col,
+        "lon_col": lon_col,
+        "all_cols": [c for c in ldf.columns if c != "_addr_str"],
+    }
+    return (ldf, meta), None
+
+
+def _render_map(lat: float, lon: float, label: str, has_exact_coord: bool):
+    try:
+        import pydeck as pdk
+
+        point_df = pd.DataFrame([{"lat": lat, "lon": lon, "label": label}])
+        layer = pdk.Layer(
+            "ScatterplotLayer",
+            data=point_df,
+            get_position="[lon, lat]",
+            get_radius=120,
+            get_fill_color="[220, 38, 38, 180]",
+            pickable=True,
+        )
+        view_state = pdk.ViewState(latitude=lat, longitude=lon, zoom=15, pitch=0)
+        deck = pdk.Deck(
+            layers=[layer],
+            initial_view_state=view_state,
+            tooltip={"text": "{label}"},
+        )
+        st.pydeck_chart(deck, use_container_width=True)
+        if not has_exact_coord:
+            st.caption("目前查找表無經緯度欄位或該筆未提供座標，地圖先以台中市西屯區中心位置示意。")
+    except Exception:
+        st.map(pd.DataFrame([{"lat": lat, "lon": lon}]), zoom=14)
+
+
 st.title("🏢 西屯區住宅大樓自動估價網站 (AVM)")
 st.caption("資料基準：西屯住宅大樓_練習資料.xlsx（價格已調整至 115 年 11 月；迴歸模型即時運算）")
 
@@ -231,10 +290,66 @@ except Exception as e:
     st.error(f"資料載入或模型訓練發生錯誤：{e}")
     st.stop()
 
+lookup_res, lookup_err = load_address_lookup(LOOKUP_FILE)
+
 tab_est, tab_info = st.tabs(["🏠 立即試算估價", "📊 模型說明與準確度"])
 
 with tab_est:
-    st.subheader("輸入房屋條件")
+    st.subheader("1. 門牌／地址查詢與區域因素帶入")
+    selected_row = None
+    lookup_meta = None
+    mapped_plan = None
+    mapped_extra_vals: dict[str, float] = {}
+
+    if lookup_err:
+        st.info(f"尚未載入「{LOOKUP_FILE}」：{lookup_err}。你仍可手動選擇細部計畫區進行估價。")
+    else:
+        ldf, lookup_meta = lookup_res
+        kw = st.text_input("輸入門牌或地址關鍵字（例如：台灣大道、市政北、逢甲、惠中）", value="")
+        filtered = ldf[ldf["_addr_str"].str.contains(kw.strip(), case=False, na=False)] if kw.strip() else ldf
+        if filtered.empty:
+            st.warning("找不到符合關鍵字的門牌，請換個關鍵字或清空搜尋框。")
+            filtered = ldf
+
+        options_list = filtered["_addr_str"].head(200).tolist()
+        chosen_addr = st.selectbox("選擇查詢門牌", options=options_list)
+        matched = filtered[filtered["_addr_str"] == chosen_addr]
+        if not matched.empty:
+            selected_row = matched.iloc[0]
+
+            if lookup_meta["plan_col"]:
+                raw_p = str(selected_row[lookup_meta["plan_col"]]).strip()
+                if raw_p in defaults["plan_options"]:
+                    mapped_plan = raw_p
+                else:
+                    for opt in defaults["plan_options"]:
+                        if raw_p and (raw_p in opt or opt in raw_p):
+                            mapped_plan = opt
+                            break
+
+            for feat_col in defaults["feature_cols"]:
+                hit_c = _pick_col(ldf, [feat_col])
+                if hit_c is not None:
+                    num_v = pd.to_numeric(selected_row[hit_c], errors="coerce")
+                    if pd.notna(num_v) and np.isfinite(float(num_v)):
+                        mapped_extra_vals[feat_col] = float(num_v)
+
+            zone_cols = [
+                c
+                for c in lookup_meta["all_cols"]
+                if c not in {lookup_meta["addr_col"], lookup_meta["lat_col"], lookup_meta["lon_col"]}
+            ]
+            if zone_cols:
+                zone_items = []
+                for zc in zone_cols[:8]:
+                    val_str = str(selected_row[zc])
+                    if pd.notna(selected_row[zc]) and val_str.strip() != "":
+                        zone_items.append(f"**{zc}**：{val_str}")
+                if zone_items:
+                    st.markdown("帶出區域因素：" + "｜".join(zone_items))
+
+    st.markdown("---")
+    st.subheader("2. 輸入房屋條件")
     col1, col2 = st.columns(2)
 
     with col1:
@@ -242,10 +357,14 @@ with tab_est:
         age_val = st.number_input("屋齡（年）例：12.0", min_value=0.0, max_value=100.0, value=12.0, step=0.5)
         floor_val = st.number_input("移轉樓層（樓）例：6", min_value=1, max_value=80, value=6, step=1)
 
+    default_plan_idx = 0
+    if mapped_plan and mapped_plan in defaults["plan_options"]:
+        default_plan_idx = defaults["plan_options"].index(mapped_plan)
+
     with col2:
         total_floor_val = st.number_input("總樓層數（樓）例：15", min_value=1, max_value=80, value=15, step=1)
         parking_val = st.number_input("車位數（個）例：1", min_value=0, max_value=20, value=1, step=1)
-        plan_choice = st.selectbox("細部計畫區", options=defaults["plan_options"], index=0)
+        plan_choice = st.selectbox("細部計畫區", options=defaults["plan_options"], index=default_plan_idx)
 
     if floor_val > total_floor_val:
         st.warning("提醒：移轉樓層大於總樓層數，請確認輸入是否正確。")
@@ -283,6 +402,10 @@ with tab_est:
         if c in row_dict:
             row_dict[c] = float(med_v)
 
+    for c, m_val in mapped_extra_vals.items():
+        if c in row_dict:
+            row_dict[c] = float(m_val)
+
     dummy_col = f"plan_{plan_choice}"
     if dummy_col in row_dict:
         row_dict[dummy_col] = 1.0
@@ -296,7 +419,7 @@ with tab_est:
     high_wan = pred_wan * (1.0 + band_pct)
 
     st.markdown("---")
-    st.subheader("估價結果")
+    st.subheader("3. 估價結果與互動地圖")
     m1, m2, m3 = st.columns(3)
     m1.metric("迴歸估計總價", f"{pred_wan:,.1f} 萬元")
     m2.metric("平均每坪單價", f"{unit_wan_per_ping:,.1f} 萬元/坪")
@@ -306,6 +429,23 @@ with tab_est:
         f"白話解讀：依目前輸入條件推估總價約 **{pred_wan:,.1f} 萬元**；"
         f"整棟分組測試集平均誤差約 **{m_b[0]:.1f}%**，跨社區或特殊產品建議搭配實價登錄逐筆比對。"
     )
+
+    map_lat = 24.1631
+    map_lon = 120.6400
+    map_label = "台中市西屯區"
+    has_coord = False
+
+    if selected_row is not None and lookup_meta is not None:
+        map_label = str(selected_row[lookup_meta["addr_col"]])
+        if lookup_meta["lat_col"] and lookup_meta["lon_col"]:
+            lat_v = pd.to_numeric(selected_row[lookup_meta["lat_col"]], errors="coerce")
+            lon_v = pd.to_numeric(selected_row[lookup_meta["lon_col"]], errors="coerce")
+            if pd.notna(lat_v) and pd.notna(lon_v) and np.isfinite(float(lat_v)) and np.isfinite(float(lon_v)):
+                map_lat = float(lat_v)
+                map_lon = float(lon_v)
+                has_coord = True
+
+    _render_map(map_lat, map_lon, map_label, has_coord)
 
 with tab_info:
     st.subheader("測試組準確度比較（誤差以還原萬元計算）")
